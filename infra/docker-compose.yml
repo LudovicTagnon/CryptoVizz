@@ -1,0 +1,206 @@
+services:
+  redpanda:
+    image: redpandadata/redpanda:latest
+    command:
+      - redpanda start
+      - --smp 1
+      - --overprovisioned
+      - --node-id 0
+      - --reserve-memory 0M
+      - --check=false
+      - --kafka-addr PLAINTEXT://0.0.0.0:9092,OUTSIDE://redpanda:9093
+      - --advertise-kafka-addr PLAINTEXT://redpanda:9092,OUTSIDE://localhost:9093
+      - --pandaproxy-addr 0.0.0.0:8082
+      - --advertise-pandaproxy-addr redpanda:8082
+      - --schema-registry-addr 0.0.0.0:8081
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD", "bash", "-c", "rpk cluster info --brokers redpanda:9092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+
+  redpanda-console:
+    image: redpandadata/console:latest
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      SCHEMAREGISTRY_ENABLED: "true"
+      SCHEMAREGISTRY_URLS: http://redpanda:8081
+    ports:
+      - "8081:8080"
+    depends_on:
+      - redpanda
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: ${MARIADB_DB:-cryptovizz}
+      MYSQL_USER: ${MARIADB_USER:-cryptouser}
+      MYSQL_PASSWORD: ${MARIADB_PASSWORD:-cryptopass}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ../db/init:/docker-entrypoint-initdb.d
+    ports:
+      - "3306:3306"
+
+  adminer:
+    image: adminer:latest
+    environment:
+      ADMINER_DEFAULT_SERVER: mariadb
+    ports:
+      - "8085:8080"
+    depends_on:
+      - mariadb
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - ~/cryptovizz-data/minio:/data
+
+  createbuckets:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set local http://minio:9000 ${MINIO_ACCESS_KEY:-minioadmin} ${MINIO_SECRET_KEY:-minioadmin};
+      /usr/bin/mc mb -p local/${MINIO_BUCKET:-cryptoviz} || true;
+      exit 0;"
+
+  bff:
+    build:
+      context: ../bff
+    environment:
+      DB_HOST: mariadb
+      DB_PORT: 3306
+      DB_NAME: ${MARIADB_DB:-cryptovizz}
+      DB_USER: ${MARIADB_USER:-cryptouser}
+      DB_PASSWORD: ${MARIADB_PASSWORD:-cryptopass}
+      CORS_ORIGINS: ${BFF_CORS_ORIGINS:-*}
+      API_TOKEN: ${BFF_TOKEN:-devtoken}
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mariadb
+
+  scraper:
+    build:
+      context: ../scraper
+    environment:
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      KAFKA_TOPIC: news_raw
+    depends_on:
+      - redpanda
+
+  ticks:
+    build:
+      context: ../ticks
+    environment:
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      KAFKA_TOPIC: ticks_raw
+      SYMBOLS: "btcusdt,ethusdt,bnbusdt,solusdt,xrpusdt,usdcusdt,dogeusdt,adausdt,trxusdt,avaxusdt,shibusdt,dotusdt,maticusdt,ltcusdt,uniusdt,atomusdt,linkusdt,bchusdt,xlmusdt,etcusdt"
+    depends_on:
+      - redpanda
+
+  spark-news:
+    build:
+      context: ../streaming
+    environment:
+      JOB: news
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      MARIADB_URL: "jdbc:mariadb://mariadb:3306/${MARIADB_DB:-cryptovizz}?user=${MARIADB_USER:-cryptouser}&password=${MARIADB_PASSWORD:-cryptopass}&sessionVariables=sql_mode=ANSI_QUOTES"
+      S3A_ENDPOINT: http://minio:9000
+      S3A_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      S3A_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      S3A_BUCKET: ${MINIO_BUCKET:-cryptoviz}
+      RAW_LAKE_PATH: s3a://${MINIO_BUCKET:-cryptoviz}/ticks_raw
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        spark-submit --master local[*] \
+          --jars /app/jars/spark-sql-kafka-0-10_2.12-3.5.1.jar,/app/jars/spark-token-provider-kafka-0-10_2.12-3.5.1.jar,/app/jars/kafka-clients-3.4.1.jar,/app/jars/mariadb-java-client-3.5.6.jar,/app/jars/hadoop-aws-3.3.2.jar,/app/jars/aws-java-sdk-bundle-1.12.262.jar \
+          --conf spark.hadoop.fs.s3a.endpoint=$$S3A_ENDPOINT \
+          --conf spark.hadoop.fs.s3a.path.style.access=true \
+          --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false \
+          --conf spark.hadoop.fs.s3a.access.key=$$S3A_ACCESS_KEY \
+          --conf spark.hadoop.fs.s3a.secret.key=$$S3A_SECRET_KEY \
+          /app/jobs/news_streaming.py
+    depends_on:
+      - redpanda
+      - mariadb
+
+  spark-ohlcv:
+    build:
+      context: ../streaming
+    environment:
+      JOB: ohlcv
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-redpanda:9092}
+      MARIADB_URL: jdbc:mariadb://mariadb:3306/${MARIADB_DB:-cryptovizz}?user=${MARIADB_USER:-cryptouser}&password=${MARIADB_PASSWORD:-cryptopass}
+      S3A_ENDPOINT: http://minio:9000
+      S3A_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      S3A_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+      S3A_BUCKET: ${MINIO_BUCKET:-cryptoviz}
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        spark-submit --master local[*] \
+          --jars /app/jars/spark-sql-kafka-0-10_2.12-3.5.1.jar,/app/jars/spark-token-provider-kafka-0-10_2.12-3.5.1.jar,/app/jars/kafka-clients-3.4.1.jar,/app/jars/mariadb-java-client-3.5.6.jar,/app/jars/hadoop-aws-3.3.2.jar,/app/jars/aws-java-sdk-bundle-1.12.262.jar \
+          --conf spark.hadoop.fs.s3a.endpoint=$$S3A_ENDPOINT \
+          --conf spark.hadoop.fs.s3a.path.style.access=true \
+          --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false \
+          --conf spark.hadoop.fs.s3a.access.key=$$S3A_ACCESS_KEY \
+          --conf spark.hadoop.fs.s3a.secret.key=$$S3A_SECRET_KEY \
+          /app/jobs/ohlcv_streaming.py
+    depends_on:
+      - redpanda
+      - mariadb
+      - minio
+
+  frontend:
+    build:
+      context: ../frontend
+    environment:
+      VITE_API_BASE: ${VITE_API_BASE:-http://localhost:8000}
+    ports:
+      - "5173:5173"
+    depends_on:
+      - bff
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    depends_on:
+      - bff
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  redpanda_data:
+  mariadb_data:
+  minio_data:

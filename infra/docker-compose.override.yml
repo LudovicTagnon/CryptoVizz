@@ -1,0 +1,4 @@
+services:
+  minio:
+    volumes:
+      - ${HOME}/cryptovizz-data/minio:/data
